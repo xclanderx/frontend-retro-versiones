@@ -1,0 +1,215 @@
+name: Compilar y publicar
+
+# Compila Frontend Retro para Windows y Android y publica aquí los instaladores.
+# El código está en un repositorio privado: se lee con el secreto LEER_CODIGO, un permiso de GitHub de solo
+# lectura y solo para ese repositorio. Este registro es público, así que no enseña líneas del código, y nada
+# del código se guarda aquí (ni en cachés ni en archivos adjuntos): solo los instaladores.
+# Se pone en marcha a mano: Actions > Compilar y publicar > Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      publicar:
+        description: Publicar la versión (si no, solo compila y prueba)
+        type: boolean
+        default: true
+
+concurrency:
+  group: compilar
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CODIGO: ${{ github.repository_owner }}/frontend-retro
+
+jobs:
+  version:
+    runs-on: ubuntu-22.04
+    outputs:
+      commit: ${{ steps.datos.outputs.commit }}
+      version: ${{ steps.datos.outputs.version }}
+      publicar: ${{ steps.datos.outputs.publicar }}
+    steps:
+      - name: Comprobar el permiso
+        env:
+          LEER_CODIGO: ${{ secrets.LEER_CODIGO }}
+        run: |
+          [ -n "$LEER_CODIGO" ] || { echo "::error::Falta el secreto LEER_CODIGO en este repositorio"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CODIGO }}
+          ref: main
+          token: ${{ secrets.LEER_CODIGO }}
+          persist-credentials: false
+          sparse-checkout: CMakeLists.txt
+          sparse-checkout-cone-mode: false
+      - id: datos
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLICAR: ${{ inputs.publicar }}
+        run: |
+          version="$(sed -n 's/^project(frontend_retro VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)"
+          case "$version" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::No se entiende la versión de CMakeLists.txt"; exit 1 ;;
+          esac
+          publicar="$PUBLICAR"
+          if [ "$publicar" = "true" ] && gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::La versión v$version ya está publicada. Sube el número en CMakeLists.txt."
+            exit 1
+          fi
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "version=$version"
+            echo "publicar=$publicar"
+          } >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: version
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CODIGO }}
+          ref: ${{ needs.version.outputs.commit }}
+          token: ${{ secrets.LEER_CODIGO }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with: { repository: libsdl-org/SDL, ref: release-3.4.10, path: deps/SDL, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { repository: FFmpeg/FFmpeg, ref: n8.1, path: deps/ffmpeg, persist-credentials: false }
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          install: >-
+            make diffutils mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-pkgconf mingw-w64-clang-x86_64-nasm
+
+      - name: SDL3
+        run: |
+          cmake -S deps/SDL -B deps/build-sdl -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_SHARED=OFF -DSDL_STATIC=ON -DCMAKE_INSTALL_PREFIX="$PWD/deps/out"
+          cmake --build deps/build-sdl
+          cmake --install deps/build-sdl
+
+      # FFmpeg LGPL con lo justo para los vídeos del scraper.
+      - name: FFmpeg
+        run: |
+          prefix="$(cygpath -m "$PWD/deps/out")"
+          cd deps/ffmpeg
+          ./configure --prefix="$prefix" --enable-shared --disable-static --disable-programs \
+            --disable-doc --disable-network --disable-autodetect --disable-everything \
+            --disable-avdevice --disable-avfilter --enable-protocol=file --enable-demuxer=mov \
+            --enable-decoder=h264,mpeg4,aac,mp3 --enable-parser=h264,aac,mpeg4video,mpegaudio \
+            --cc=clang --enable-w32threads --extra-ldflags=-static
+          make -j4
+          make install
+
+      # Los avisos del compilador citan el código: del registro solo se enseña dónde está el error.
+      - name: Compilar y probar
+        run: |
+          export PKG_CONFIG_PATH="$PWD/deps/out/lib/pkgconfig"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/deps/out" \
+            -DCMAKE_BUILD_RPATH= -DCMAKE_EXE_LINKER_FLAGS=
+          if ! cmake --build build > build/registro.txt 2>&1; then
+            grep -E "error:|undefined symbol" build/registro.txt | head -40
+            exit 1
+          fi
+          export PATH="$PWD/deps/out/bin:$PATH"
+          if ! ctest --test-dir build --output-on-failure > build/pruebas.txt 2>&1; then
+            grep -oE "Fallo en la línea [0-9]+|tests failed.*" build/pruebas.txt || echo "Han fallado las pruebas"
+            exit 1
+          fi
+
+      - name: Preparar el paquete
+        run: |
+          mkdir -p paquete
+          cp -R assets config paquete/
+          cp deps/ffmpeg/COPYING.LGPLv2.1 paquete/FFMPEG-LICENSE.txt
+          cp build/frontend_retro.exe deps/out/bin/*.dll paquete/
+          # Comprueba que arranca solo con lo que lleva el paquete.
+          PATH="/usr/bin" ./paquete/frontend_retro --version
+          echo "VERSION=$(./paquete/frontend_retro --version | tr -d '\r')" >> "$GITHUB_ENV"
+
+      - name: Instalador
+        shell: pwsh
+        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$env:VERSION" installer\windows.iss'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-retro-windows-x64
+          if-no-files-found: error
+          retention-days: 5
+          path: frontend-retro-*.exe
+
+  android:
+    needs: version
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CODIGO }}
+          ref: ${{ needs.version.outputs.commit }}
+          token: ${{ secrets.LEER_CODIGO }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with: { repository: libsdl-org/SDL, ref: release-3.4.10, path: deps/SDL, persist-credentials: false }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - name: Compilar el APK
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          codigo="$(echo "$VERSION" | awk -F. '{print $1*10000 + $2*100 + $3}')"
+          cd android
+          if ! ./gradlew --no-daemon assembleRelease -PsdlDir="$GITHUB_WORKSPACE/deps/SDL" \
+              -PappVersion="$VERSION" -PappCode="$codigo" \
+              -PndkVersion="$(basename "$ANDROID_NDK_LATEST_HOME")" > registro.txt 2>&1; then
+            grep -E "error:|undefined symbol|What went wrong|^> " registro.txt | head -40
+            exit 1
+          fi
+          apk="../frontend-retro-$VERSION-android.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$apk"
+          # Un APK sin la configuración y las imágenes dentro no sirve: la app se queda sin sistemas.
+          # Los 32 bits hacen falta en muchas teles.
+          unzip -l "$apk" > contenido.txt
+          for archivo in assets/archivos.txt assets/config/systems.ini lib/arm64-v8a/libmain.so \
+                         lib/armeabi-v7a/libmain.so; do
+            grep -q " $archivo\$" contenido.txt \
+              || { echo "::error::El APK no lleva $archivo dentro"; exit 1; }
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-retro-android
+          if-no-files-found: error
+          retention-days: 5
+          path: frontend-retro-*.apk
+
+  publicar:
+    if: needs.version.outputs.publicar == 'true'
+    needs: [version, windows, android]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ETIQUETA: v${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { merge-multiple: true, path: instaladores }
+      - name: Crear la versión
+        run: |
+          ls -l instaladores
+          gh release create "$ETIQUETA" instaladores/frontend-retro-* --repo "$GITHUB_REPOSITORY" \
+            --title "$ETIQUETA" --notes "Instaladores de la version $ETIQUETA."
+      # Solo se guardan las tres últimas. Si falla, la nueva ya está publicada.
+      - uses: actions/checkout@v4
+        with: { path: aqui, persist-credentials: false }
+      - name: Borrar las versiones antiguas
+        continue-on-error: true
+        run: sh aqui/tools/borrar_versiones.sh "$GITHUB_REPOSITORY" 3
